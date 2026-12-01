@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/grafana/gcx/internal/format"
+	"github.com/grafana/gcx/internal/gcxerrors"
 	cmdio "github.com/grafana/gcx/internal/output"
 	"github.com/grafana/gcx/internal/shared"
-	"github.com/grafana/gcx/internal/style"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"golang.org/x/sync/errgroup"
@@ -48,7 +48,7 @@ type alertGroupListOpts struct {
 	// endpoint's `next` cursors to exhaustion.
 	Limit int
 
-	// Filter flags. See ADR 001 § 1 (alert-groups list defaults).
+	// Filter flags. See RFC 020 § 1 (alert-groups list defaults).
 	States             []string
 	Teams              []string
 	Integrations       []string
@@ -248,7 +248,7 @@ type alertGroupListFilters struct {
 }
 
 // resolveAlertGroupListFilters validates and normalizes the user-facing flag
-// set into wire-ready filters, applying ADR 001 § 1 defaults:
+// set into wire-ready filters, applying RFC 020 § 1 defaults:
 //   - status defaults to firing+acknowledged+silenced (excluding resolved),
 //   - is_root=true is always applied (excluding child groups merged into parents),
 //   - --all bypasses both defaults,
@@ -825,9 +825,9 @@ type alertGroupPageInfo struct {
 // pagination ends at or before the limit, and always at limit == 0. Nothing
 // is silenced here; each caller decides how to surface the page info. The
 // list command emits list_meta plus stderr hints; resolveBulkTargets
-// discards it, so a bounded bulk-by-filter sweep is still silent — tracked
-// for a per-command decision in
-// docs/research/2026-07-17-global-limit-investigation.md § 6.
+// discards it, so a bounded bulk-by-filter sweep is still silent. See the
+// open disclosure decision in docs/design/output.md § 15.7
+// (IRM bulk-by-filter mutations).
 func listAlertGroupsRaw(ctx context.Context, c *OnCallClient, filters alertGroupListFilters, limit int) ([]json.RawMessage, alertGroupPageInfo, error) {
 	params := url.Values{}
 	if w := filters.StartedAt; w != nil {
@@ -981,22 +981,7 @@ func formatRelativeAge(ts string) string {
 			return "-"
 		}
 	}
-	d := time.Since(t)
-	if d < 0 {
-		d = -d
-	}
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	default:
-		return fmt.Sprintf("%dw ago", int(d.Hours()/(24*7)))
-	}
+	return cmdio.RelativeAge(time.Since(t).Abs())
 }
 
 // alertCollapseKey returns the de-duplication key for an alert envelope:
@@ -1020,7 +1005,7 @@ func alertCollapseKey(env alertEnvelope) string {
 	return "id:" + env.Metadata.Name
 }
 
-// applyAlertCollapse implements the ADR §6 collapse semantics for
+// applyAlertCollapse implements the RFC 020 §6 collapse semantics for
 // `alert-groups list-alerts`. With history=false (default), groups stored
 // alerts by alertCollapseKey; emits one envelope per unique key with
 // status.occurrences = count within that group; preserves the first-seen
@@ -1244,7 +1229,7 @@ func newAlertGroupListAlertsCommand(loader OnCallConfigLoader) *cobra.Command {
 				return err
 			}
 
-			// Collapse semantics (ADR §6 + brief A2): default mode groups
+			// Collapse semantics (RFC 020 §6 + brief A2): default mode groups
 			// stored alerts by their AM fingerprint (== hash of labels) and
 			// emits one row per unique label set with occurrences=N. With
 			// --history the collapse is bypassed: every stored alert is its
@@ -1330,7 +1315,7 @@ func (o *finalShiftsOpts) setup(flags *pflag.FlagSet) {
 	o.Start = today
 	o.End = endDate
 
-	o.IO.RegisterCustomCodec("table", &finalShiftTableCodec{})
+	cmdio.RegisterTable(&o.IO, finalShiftTable())
 	o.IO.DefaultFormat("table")
 	o.IO.BindFlags(flags)
 	flags.StringVar(&o.Start, "start", o.Start, "Start date (YYYY-MM-DD)")
@@ -1509,12 +1494,14 @@ func newUsersCurrentCommand(loader OnCallConfigLoader) *cobra.Command {
 // ---------------------------------------------------------------------------
 
 type escalateOpts struct {
-	IO        cmdio.Options
-	Title     string
-	Message   string
-	Team      string
-	UserIDs   []string
-	Important bool
+	IO            cmdio.Options
+	Title         string
+	Message       string
+	Team          string
+	UserIDs       []string
+	Important     bool
+	IncidentID    string
+	incidentIDSet bool
 }
 
 func (o *escalateOpts) setup(flags *pflag.FlagSet) {
@@ -1531,11 +1518,22 @@ func (o *escalateOpts) setup(flags *pflag.FlagSet) {
 	flags.StringVar(&o.Team, "team", "", "Team ID")
 	flags.StringSliceVar(&o.UserIDs, "user-ids", nil, "User IDs (comma-separated)")
 	flags.BoolVar(&o.Important, "important", false, "Mark as important")
+	flags.StringVar(&o.IncidentID, "incident-id", "", "Incident ID to associate with the page (optional, must not be blank when set)")
 }
 
 func (o *escalateOpts) Validate() error {
-	if o.Title == "" {
-		return errors.New("--title is required")
+	if strings.TrimSpace(o.Title) == "" {
+		return &gcxerrors.UsageError{
+			Message:     `--title is required and must not be blank. Provide a title, for example --title "Database outage".`,
+			Suggestions: []string{"See examples: gcx irm oncall escalate --help"},
+		}
+	}
+	o.IncidentID = strings.TrimSpace(o.IncidentID)
+	if o.incidentIDSet && o.IncidentID == "" {
+		return &gcxerrors.UsageError{
+			Message:     "--incident-id must not be blank: provide an incident ID or omit the flag to page without linking an incident",
+			Suggestions: []string{"Find incident IDs: gcx irm incidents list"},
+		}
 	}
 	return nil
 }
@@ -1545,7 +1543,20 @@ func newEscalateCommand(loader OnCallConfigLoader) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "escalate",
 		Short: "Create a direct escalation.",
+		Long: `Page users or a team. Use --incident-id to associate the page with an existing incident.
+Incident participants, timeline activity, and context update asynchronously;
+do not repeat a successful page while waiting for those updates.`,
+		Example: `  # Page a user
+  gcx irm oncall escalate --title "Database outage" --user-ids U123
+
+  # Page a team for an incident (IDs: gcx irm incidents list)
+  gcx irm oncall escalate --title "Database outage" --team T123 --incident-id 4
+
+  # Send an important page to multiple users for an incident
+  gcx irm oncall escalate --title "Database outage" --user-ids U123,U456 --important --incident-id 4`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts.incidentIDSet = cmd.Flags().Changed("incident-id")
 			if err := opts.IO.Validate(); err != nil {
 				return err
 			}
@@ -1573,6 +1584,7 @@ func newEscalateCommand(loader OnCallConfigLoader) *cobra.Command {
 				Team:                    opts.Team,
 				Users:                   users,
 				ImportantTeamEscalation: opts.Important,
+				IncidentID:              opts.IncidentID,
 			}
 
 			result, err := client.CreateDirectPaging(cmd.Context(), input)
@@ -1800,27 +1812,14 @@ func alertRichToEnvelope(api *alertAPI, rich *AlertRich, groupID, namespace stri
 	}, nil
 }
 
-type finalShiftTableCodec struct{ noDecodeCodec }
-
-func (c *finalShiftTableCodec) Format() format.Format { return "table" }
-
-func (c *finalShiftTableCodec) Encode(w io.Writer, v any) error {
-	items, ok := v.([]FlatShift)
-	if !ok {
-		return errors.New("invalid data type for table codec: expected []FlatShift")
+func finalShiftTable() cmdio.Table[FlatShift] {
+	return cmdio.Table[FlatShift]{
+		Columns: []cmdio.Column[FlatShift]{
+			{Header: "USER_PK", Content: func(s FlatShift) string { return s.UserPK }},
+			{Header: "EMAIL", Content: func(s FlatShift) string { return s.UserEmail }},
+			{Header: "USERNAME", Content: func(s FlatShift) string { return s.UserUsername }},
+			{Header: "START", Content: func(s FlatShift) string { return s.ShiftStart[:min(len(s.ShiftStart), 16)] }},
+			{Header: "END", Content: func(s FlatShift) string { return s.ShiftEnd[:min(len(s.ShiftEnd), 16)] }},
+		},
 	}
-
-	t := style.NewTable("USER_PK", "EMAIL", "USERNAME", "START", "END")
-	for _, item := range items {
-		start := item.ShiftStart
-		if len(start) > 16 {
-			start = start[:16]
-		}
-		end := item.ShiftEnd
-		if len(end) > 16 {
-			end = end[:16]
-		}
-		t.Row(item.UserPK, item.UserEmail, item.UserUsername, start, end)
-	}
-	return t.Render(w)
 }

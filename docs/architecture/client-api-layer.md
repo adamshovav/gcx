@@ -2,13 +2,26 @@
 
 ## Overview
 
-gcx has three distinct client paths to Grafana. The primary path uses the
+gcx uses distinct client paths to Grafana. The primary path uses the
 Kubernetes dynamic client stack (k8s.io/client-go) to talk to Grafana's
-Kubernetes-compatible `/apis` endpoint for resource CRUD. A secondary path uses
-the Grafana OpenAPI generated client (`grafana-openapi-client-go`) for
-non-resource operations like health checks and datasource listing. A third path
-uses `rest.HTTPClientFor` directly to execute datasource-specific queries
-(PromQL, LogQL) against Grafana's `/apis` query endpoints.
+Kubernetes-compatible `/apis` endpoint for resource CRUD. A secondary path makes
+plain HTTP requests to Grafana's `/api` for the non-resource checks gcx needs:
+the health/version probe, the signed-in user, and the anonymous frontend
+settings probe used to detect the target before login. Direct HTTP
+clients use `rest.HTTPClientFor` for datasource queries and global resource search
+against their respective `/apis` endpoints.
+
+---
+
+## Global Resource Search
+
+Experimental `gcx resources search` uses the selected context's namespace and
+authenticated HTTP transport to call
+`/apis/search.grafana.app/v0alpha1/namespaces/{namespace}/global/search/hybrid`.
+If the caller selects no resource types, Grafana uses its configured defaults.
+The response contains ranked matches with scores and matching text.
+See the [resource management guide](../sources/resources/manage-resources.md#search-resources-by-relevance)
+for usage.
 
 ---
 
@@ -36,17 +49,17 @@ config.NamespacedRESTConfig        (embeds rest.Config + Namespace string)
               dynamic.VersionedClient     (same interface + auto-version re-fetch)
 ```
 
-The secondary OpenAPI path is independent:
+The secondary `/api` path is independent:
 
 ```
 config.Context
         |
         v
-grafana.ClientFromContext()     [internal/grafana/client.go]
-        |  - parses server URL into Host/BasePath/Scheme
-        |  - applies auth (basic or API key)
+grafana.GetVersion() / grafana.SignedInUserID()   [internal/grafana/client.go]
+        |  - GET <server>/api/health or /api/user
+        |  - applies the selected auth (basic or token) and X-Grafana-Org-Id
         v
-*goapi.GrafanaHTTPAPI           (generated OpenAPI client, /api base path)
+httputils.NewDefaultClientWithTLS   (CLI transport, payload logging)
 ```
 
 The third path for datasource queries also starts from `NamespacedRESTConfig`
@@ -147,15 +160,24 @@ namespace string.
 **Stack ID auto-discovery** (`internal/config/stack_id.go`):
 
 ```
-GET {server}/bootdata
-→ { "settings": { "namespace": "stacks-98765" } }
+GET {server}/apis/iam.grafana.app/v0alpha1/whoami
+→ { "namespace": "stacks-98765", ... }
 → parse "stacks-98765" → StackID = 98765
 → namespace = "stacks-98765"
+
+fallback (whoami non-200 / unparseable):
+GET {server}/bootdata
+→ { "settings": { "namespace": "stacks-98765" } }
 ```
 
-Uses a dedicated 5-second-timeout HTTP client (separate from the main client).
-If the endpoint returns non-200 or an on-prem namespace (e.g., `"grafana"`),
-discovery fails and the configured values are used as-is.
+Uses a dedicated 5-second-timeout, no-retry HTTP client (separate from the
+main client) that attaches the selected credentials directly instead of going
+through the OAuth refresh transport. A whoami answer with a non-stack namespace
+(e.g. `"default"`) falls through to `/bootdata`; if that also yields no stack
+ID, discovery fails and the configured values are used as-is. A network-level
+whoami failure (connection error, timeout) skips `/bootdata` outside OAuth mode,
+since it targets the same host.
+See [Stack ID Auto-Discovery](config-system.md#stack-id-auto-discovery).
 
 ### Layer 3: `NamespacedClient` — Primary CRUD Client
 
@@ -206,15 +228,16 @@ client := dynamic.NewNamespacedClient(namespace, myDynamicClient)
 
 Embeds `*NamespacedClient` and adds automatic version re-fetching. Grafana
 resources can carry a `status.conversion.storedVersion` field indicating the
-actual stored API version differs from the requested version. When that field is
-present, `VersionedClient` re-fetches the resource using the stored version.
+actual stored API version differs from the requested version. `VersionedClient`
+re-fetches that version only when `status.conversion.failed` is true. Successful
+conversions retain the requested representation, including schema v2 dashboard layouts.
 
 **Flow for a List operation:**
 ```
 1. Call NamespacedClient.List(ctx, desc, opts)      → initial list in requested version
-2. For each item, check status.conversion.storedVersion
-3. Items without storedVersion → kept as-is
-4. Items with storedVersion X  → grouped by new Descriptor{version=X}
+2. For each item, check status.conversion.failed and storedVersion
+3. Successful conversions or items without storedVersion → kept as-is
+4. Failed conversions with storedVersion X → grouped by new Descriptor{version=X}
 5. Call NamespacedClient.GetMultiple for each group  → re-fetch at correct version
 6. Return merged list
 ```
@@ -282,43 +305,30 @@ k8s dynamic client  →  apierrors.StatusError
 
 ---
 
-## Grafana OpenAPI Client (Secondary Path)
+## Grafana `/api` Requests (Secondary Path)
 
 **File:** `internal/grafana/client.go`
 
-The `grafana-openapi-client-go` generated client targets `/api` (not `/apis`)
-and is used for Grafana-specific operations that are not part of the K8s API:
-
-```go
-func ClientFromContext(ctx *config.Context) (*goapi.GrafanaHTTPAPI, error) {
-    cfg := &goapi.TransportConfig{
-        Host:     grafanaURL.Host,
-        BasePath: grafanaURL.Path + "/api",
-        Schemes:  []string{grafanaURL.Scheme},
-    }
-    // Auth and TLS use the same authoritative selection as rest.Config.
-    method, err := ctx.EffectiveGrafanaAuthMethod()
-    selectedTLS, err := ctx.EffectiveGrafanaTLS()
-    if selectedTLS != nil {
-        cfg.TLSConfig, err = selectedTLS.ToStdTLSConfig()
-    }
-    switch method {
-    case "basic":
-        cfg.BasicAuth = url.UserPassword(ctx.Grafana.User, ctx.Grafana.Password)
-    case "token":
-        cfg.APIKey = ctx.Grafana.APIToken
-    }
-    return goapi.NewHTTPClientWithConfig(strfmt.Default, cfg), nil
-}
-```
+Grafana-specific checks that are not part of the K8s API target `/api` (not
+`/apis`) with plain HTTP requests rather than a generated client, so gcx
+doesn't link the generated Grafana API client and the go-openapi stack for two
+GET requests. `getJSON` applies auth and TLS with the same authoritative
+selection as `rest.Config` (`EffectiveGrafanaAuthMethod`,
+`EffectiveGrafanaTLS`): only the selected credential is attached, OAuth
+requests are anonymous against the direct Grafana endpoint, and mTLS
+authenticates at the transport layer. A non-2xx response becomes a
+`*grafana.StatusError`, which carries the status but not the body, since error
+bodies can echo credentials.
 
 **Current usages:**
 - `grafana.GetVersion()` — calls `GET /api/health` to check Grafana version
-- Version compatibility checks before operations
-- Datasources list and get — queries the `/api/datasources` endpoint
+- `grafana.SignedInUserID()` — calls `GET /api/user` to verify basic-auth
+  credentials during login
+- `grafana.FetchAnonymousSettings()` — calls `GET /api/frontend/settings`
+  without credentials to detect the target (for example, Grafana Cloud) before
+  login
 
 **Does NOT use:**
-- `internal/httputils` (the OpenAPI client manages its own transport)
 - `NamespacedRESTConfig` (completely separate connection setup)
 
 ---
@@ -398,80 +408,18 @@ data-frame envelope:
 
 ## HTTP Utilities (`internal/httputils`)
 
-Central HTTP client factory for all non-K8s HTTP calls. The K8s dynamic client
-path uses `rest.Config` with a `WrapTransport` hook that chains
-`LoggingRoundTripper`; all other callers use `httputils` directly.
+[internal/httputils](../../internal/httputils/) supplies direct HTTP client construction, logging middleware, and server response helpers. Grafana-authenticated clients reuse the selected `rest.Config` transport; the dynamic client installs logging through `WrapTransport`. `CloudRESTConfig.HTTPClient` uses the direct factory only when it has no REST config; otherwise it uses `rest.HTTPClientFor` and its configured transport chain. The development proxy uses `rest.TransportFor` to share selected auth and TLS.
 
-### `client.go` — Client Factory
+`NewDefaultClient(ctx)` provides the standard logging middleware and timeout. `NewClient(ClientOpts)` accepts explicit middleware, TLS, and timeout settings; nil middleware defaults to ordinary request logging. The root pre-run threads the payload-logging option through `context.Context`, avoiding flag parameters throughout constructors.
 
-```go
-func NewDefaultClient(ctx context.Context) *http.Client   // standard: LoggingRoundTripper, 60s timeout
-func NewClient(opts ClientOpts) *http.Client               // custom: explicit middleware, TLS, timeout
-```
+| Logging | Behavior |
+|---|---|
+| Ordinary request logging | Method, URL, and status at Debug for 2xx–4xx; Warn for 5xx and transport errors |
+| Opt-in payload logging | Full request/response dumps at Debug, enabled by `--insecure-log-http-payload` |
 
-`NewDefaultClient` wraps the transport with `LoggingRoundTripper` (Debug for
-2xx/3xx/4xx, Warn for 5xx + transport errors). When `PayloadLogging(ctx)` is
-true (set by `--insecure-log-http-payload`), it additionally wraps with
-`RequestResponseLoggingMiddleware` for full request/response body dumps.
-`NewClient` applies the first middleware closest to the base transport, so the
-dump middleware comes first in the slice and runs last before the wire. It
-therefore shows every header that an outer layer adds.
+The first middleware in the slice is closest to the base transport. Payload dumping is the innermost layer in both transport paths, so it includes headers added by outer authentication, caller-ID, and user-agent layers. Failed dumps produce Debug records.
 
-`NewClient` accepts explicit `ClientOpts` for custom middleware stacks, TLS
-configuration, and timeouts. If `Middlewares` is nil, it defaults to
-`[]Middleware{LoggingMiddleware}`.
-
-### `context.go` — Payload Logging Context
-
-```go
-func WithPayloadLogging(ctx context.Context, enabled bool) context.Context
-func PayloadLogging(ctx context.Context) bool
-```
-
-The `--insecure-log-http-payload` flag value is threaded into the context by root
-`PersistentPreRun` and read by `NewDefaultClient`. This avoids passing flag
-values through constructor chains.
-
-### `logger.go` — Logging Round-Trippers
-
-| Type | Log level | Content | Visible at |
-|------|-----------|---------|------------|
-| `LoggingRoundTripper` | Debug (2xx-4xx), Warn (5xx/error) | method, URL, status | `-vvv` / `-v` |
-| `RequestResponseLoggingRoundTripper` | Debug | Full dump via `httputil.DumpRequestOut` / `DumpResponse`, labelled `http request dump` and `http response dump` | `-vvv` + `--insecure-log-http-payload` |
-
-`RequestResponseLoggingRoundTripper` is the innermost layer in both tiers, so
-the dump shows the bearer token, the caller id, and the user agent that outer
-layers add. A failed dump logs a Debug record with the reason.
-
-### `response.go` — Server Response Helpers
-
-Used by server-side HTTP handlers in `internal/server/handlers/`.
-
-### `useragent.go`
-
-`UserAgentTransport` wraps any `http.RoundTripper` and injects the `User-Agent`
-header (`gcx/{version} ({os}/{arch}; user={human|agent})`) via `version.UserAgent()`
-on every request. The `user` token comes from `agent.IsAgentMode()`, the same
-detection usage stats report as `is_agent`. Used by `NewClient` (and thus
-`NewDefaultClient`) and `NewGCOMClient`. The k8s dynamic client gets User-Agent
-through `rest.Config.UserAgent`.
-
-### Callers
-
-| Caller | Factory | Notes |
-|--------|---------|-------|
-| Provider clients (SLO, Synth, Fleet, k6) | `NewDefaultClient(ctx)` | Via `CloudRESTConfig.HTTPClient(ctx)` when `RESTConfig` is nil; see note below |
-| Assistant client | `NewDefaultClient(ctx)` | Direct call |
-| K8s tier (dynamic client, query clients) | `rest.Config.WrapTransport` | Chains `LoggingRoundTripper` via `NewNamespacedRESTConfig` |
-| Dev server (`internal/server`) | `NewClient(ClientOpts{...})` | Custom TLS from config context |
-
-> **Note on `CloudRESTConfig.HTTPClient(ctx)`:** When `RESTConfig` is nil (most
-> external-API providers), it delegates to `httputils.NewDefaultClient(ctx)` and
-> gets `LoggingRoundTripper`. When `RESTConfig` is non-nil, it falls back to
-> `rest.HTTPClientFor()`, which does NOT go through `httputils` directly — logging
-> is provided by the K8s `WrapTransport` chain instead.
-
----
+`UserAgentTransport` injects `version.UserAgent()` for direct clients. The dynamic client supplies the same value through `rest.Config.UserAgent`. The human/agent label uses the same mode detector as usage telemetry.
 
 ## Authentication Flow Summary
 
@@ -481,8 +429,8 @@ GrafanaConfig.APIToken != ""
     ├─ dynamic path       →  rest.Config.BearerToken
     │                        k8s transport sets "Authorization: Bearer <token>"
     │
-    ├─ OpenAPI path        →  TransportConfig.APIKey
-    │                        generated client sets "Authorization: Bearer <token>"
+    ├─ /api path          →  grafana.getJSON
+    │                        sets "Authorization: Bearer <token>" on the request
     │
     └─ query clients path →  rest.Config.BearerToken (via rest.HTTPClientFor)
                              same http.Client used by prometheus.Client / loki.Client
@@ -492,8 +440,8 @@ GrafanaConfig.User != ""
     ├─ dynamic path       →  rest.Config.Username + Password
     │                        k8s transport sets "Authorization: Basic <b64(user:pass)>"
     │
-    ├─ OpenAPI path        →  TransportConfig.BasicAuth
-    │                        generated client sets "Authorization: Basic <b64(user:pass)>"
+    ├─ /api path          →  grafana.getJSON
+    │                        req.SetBasicAuth sets "Authorization: Basic <b64(user:pass)>"
     │
     └─ query clients path →  rest.Config.Username + Password (via rest.HTTPClientFor)
                              same mechanism as dynamic path
@@ -558,23 +506,6 @@ To add a new operation to the dynamic client path (e.g., `Patch`):
 
 ---
 
-## Key Files Reference
+## Implementation Boundary
 
-| File | Purpose |
-|---|---|
-| `internal/config/types.go` | `GrafanaConfig`, `TLS`, `Context` data structures |
-| `internal/config/rest.go` | `NewNamespacedRESTConfig()` — converts config to k8s REST config |
-| `internal/config/stack_id.go` | `DiscoverStackID()` — auto-detect Grafana Cloud namespace |
-| `internal/resources/dynamic/namespaced_client.go` | Primary CRUD client wrapping k8s dynamic.Interface |
-| `internal/resources/dynamic/versioned_client.go` | Version-aware client for pull operations |
-| `internal/resources/dynamic/errors.go` | `ParseStatusError()` / `APIError` — error translation |
-| `internal/grafana/client.go` | OpenAPI client factory for /api operations |
-| `internal/httputils/client.go` | Central HTTP client factory (`NewDefaultClient`, `NewClient`) |
-| `internal/httputils/context.go` | `--insecure-log-http-payload` context threading |
-| `internal/httputils/logger.go` | Debug-logging round-tripper |
-| `internal/httputils/response.go` | HTTP response helpers for server handlers |
-| `internal/resources/remote/remote.go` | `Processor` interface definition |
-| `internal/resources/remote/puller.go` | `PullClient` interface, `Puller` using `VersionedClient` |
-| `internal/resources/remote/pusher.go` | `PushClient` interface, `Pusher` using `NamespacedClient` |
-| `internal/query/prometheus/client.go` | Prometheus query client using `rest.HTTPClientFor` |
-| `internal/query/loki/client.go` | Loki query client using `rest.HTTPClientFor` |
+[internal/config](../../internal/config/) constructs the selected REST configuration. [Dynamic resource clients](../../internal/resources/dynamic/) own Kubernetes request and version semantics, while [remote pipelines](../../internal/resources/remote/) depend on operation-specific client interfaces. [Query clients](../../internal/query/) reuse authenticated HTTP transport without taking on dynamic-resource behavior.
